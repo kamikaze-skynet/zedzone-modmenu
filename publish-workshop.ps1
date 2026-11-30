@@ -89,21 +89,47 @@ $Vdf = Join-Path $Dist "workshop_item.vdf"
 # ---- 4. upload
 if ($isNew) { Write-Host "==> Creating a new Workshop item ($Visibility)" -ForegroundColor Cyan }
 else        { Write-Host "==> Updating Workshop item $Id" -ForegroundColor Cyan }
+function Get-ItemUpdated([string]$itemId) {
+    # Public Steam Web API, no key needed. Returns the item's last-update time, or 0.
+    try {
+        $r = Invoke-RestMethod -Method Post -Uri "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/" `
+            -Body @{ itemcount = 1; "publishedfileids[0]" = $itemId } -TimeoutSec 20
+        return [long]$r.response.publishedfiledetails[0].time_updated
+    } catch { return 0 }
+}
+$before = if ($isNew) { 0 } else { Get-ItemUpdated $Id }
+
 & $SteamCmd +login $SteamUser +workshop_build_item $Vdf +quit
+$steamExit = $LASTEXITCODE
 
 # SteamCMD writes the item id back into the VDF after a successful upload.
 $after = Get-Content $Vdf -Raw
-if ($after -match '"publishedfileid"\s+"(\d+)"' -and $Matches[1] -ne "0") {
+$failed = $false
+if ($after -match '"publishedfileid"\s+"(\d+)"' -and $Matches[1] -ne "0" -and -not $isNew) {
+    # SteamCMD prints "ERROR (Access Denied)" and still exits normally, and the VDF already
+    # holds the item id, so check with Steam that the item really changed.
+    $now = 0
+    for ($i = 0; $i -lt 6; $i++) {
+        Start-Sleep -Seconds 5
+        $now = Get-ItemUpdated $Id
+        if ($now -gt $before) { break }
+    }
+    if ($before -gt 0 -and $now -gt 0 -and $now -le $before) { $failed = $true }
+}
+if ($steamExit -ne 0) { $failed = $true }
+if (-not $failed -and $after -match '"publishedfileid"\s+"(\d+)"' -and $Matches[1] -ne "0") {
     $newId = $Matches[1]
     if ($isNew) {
         Set-Content -Path $IdFile -Value $newId -Encoding ASCII
         Write-Host "    saved item id to workshop\publishedfileid.txt - commit it" -ForegroundColor Yellow
     }
     Write-Host ""
-    Write-Host " Done: https://steamcommunity.com/sharedfiles/filedetails/?id=$newId" -ForegroundColor Green
+    Write-Host " Done: ModMenu $Version uploaded - https://steamcommunity.com/sharedfiles/filedetails/?id=$newId" -ForegroundColor Green
 } else {
     Write-Host ""
-    Write-Host " Upload did not finish - read the SteamCMD output above." -ForegroundColor Red
+    Write-Host " Upload FAILED - nothing changed on the Workshop. Read the SteamCMD output above." -ForegroundColor Red
+    Write-Host " If it says 'Access Denied' or a login error, log in again (password + Steam Guard), then rerun this script:" -ForegroundColor Red
+    Write-Host "   & `"$SteamCmd`" +login $SteamUser +quit" -ForegroundColor Yellow
     Write-Host " (First time: accept the Workshop agreement on the Steam website if it asks.)" -ForegroundColor Red
     exit 1
 }
